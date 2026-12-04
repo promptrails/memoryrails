@@ -1,0 +1,129 @@
+package memoryrails
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"time"
+)
+
+// EvictionConfig bounds how many memories are kept and how long. It is applied
+// by [Manager.Prune], and automatically after each store when AutoPrune is set.
+type EvictionConfig struct {
+	// MaxMemories caps how many memories are kept; the lowest-importance ones
+	// past the cap are evicted. 0 means no cap.
+	MaxMemories int
+
+	// TTL evicts memories not accessed (or, if never accessed, not created)
+	// within this duration. 0 means no TTL.
+	TTL time.Duration
+
+	// AutoPrune runs Prune after each Remember/Consolidate when set. Off by
+	// default, since pruning scans the store.
+	AutoPrune bool
+}
+
+func (c EvictionConfig) enabled() bool {
+	return c.MaxMemories > 0 || c.TTL > 0
+}
+
+// PruneOptions narrows what [Manager.Prune] considers, for example to one
+// subject's memories.
+type PruneOptions struct {
+	// Scope limits pruning to memories in this scope. Zero value prunes all.
+	Scope Scope
+
+	// Type limits pruning to one memory type. Empty prunes all types.
+	Type MemoryType
+}
+
+// Prune evicts memories per the configured [EvictionConfig]: first those past
+// the TTL, then, if still over the cap, the lowest-importance ones. It returns
+// how many were deleted. With no eviction configured it is a no-op.
+func (m *Manager) Prune(ctx context.Context, opts ...PruneOptions) (int, error) {
+	if !m.eviction.enabled() {
+		return 0, nil
+	}
+	var opt PruneOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+
+	all, err := m.store.List(ctx, ListOptions{Type: opt.Type})
+	if err != nil {
+		return 0, fmt.Errorf("memoryrails: list for prune failed: %w", err)
+	}
+	memories := filterByScope(all, opt.Scope)
+
+	now := time.Now()
+	deleted := 0
+	kept := memories[:0]
+	for _, mem := range memories {
+		if m.eviction.TTL > 0 && now.Sub(lastTouch(mem)) > m.eviction.TTL {
+			if err := m.store.Delete(ctx, mem.ID); err != nil {
+				return deleted, fmt.Errorf("memoryrails: delete %q failed: %w", mem.ID, err)
+			}
+			deleted++
+			continue
+		}
+		kept = append(kept, mem)
+	}
+
+	if m.eviction.MaxMemories > 0 && len(kept) > m.eviction.MaxMemories {
+		// Evict the least important first; break ties by oldest access.
+		sort.SliceStable(kept, func(i, j int) bool {
+			if kept[i].Importance != kept[j].Importance {
+				return kept[i].Importance < kept[j].Importance
+			}
+			return lastTouch(kept[i]).Before(lastTouch(kept[j]))
+		})
+		for _, mem := range kept[:len(kept)-m.eviction.MaxMemories] {
+			if err := m.store.Delete(ctx, mem.ID); err != nil {
+				return deleted, fmt.Errorf("memoryrails: delete %q failed: %w", mem.ID, err)
+			}
+			deleted++
+		}
+	}
+	return deleted, nil
+}
+
+// filterByScope keeps the memories whose metadata carries every non-empty
+// field of the scope. An empty scope keeps everything.
+func filterByScope(memories []*Memory, scope Scope) []*Memory {
+	if scope.empty() {
+		return memories
+	}
+	want := scope.apply(nil)
+	out := memories[:0]
+	for _, mem := range memories {
+		match := true
+		for k, v := range want {
+			if mem.Metadata[k] != v {
+				match = false
+				break
+			}
+		}
+		if match {
+			out = append(out, mem)
+		}
+	}
+	return out
+}
+
+// lastTouch is when a memory was last accessed, falling back to when it was
+// created if it has never been accessed.
+func lastTouch(mem *Memory) time.Time {
+	if !mem.LastAccessedAt.IsZero() {
+		return mem.LastAccessedAt
+	}
+	return mem.CreatedAt
+}
+
+// maybeAutoPrune runs Prune when AutoPrune is configured, ignoring its count.
+func (m *Manager) maybeAutoPrune(ctx context.Context) error {
+	if !m.eviction.AutoPrune || !m.eviction.enabled() {
+		return nil
+	}
+	_, err := m.Prune(ctx)
+	return err
+}

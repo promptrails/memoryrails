@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"sort"
 	"time"
 )
 
@@ -25,6 +26,10 @@ type RecallOptions struct {
 	// UpdateAccess increments the access count and timestamp of returned memories.
 	// Default: true.
 	UpdateAccess *bool
+
+	// Scope limits the recall to memories stored under the same subject
+	// (user, session, agent). Zero value recalls across all scopes.
+	Scope Scope
 }
 
 // RememberOptions configures how a memory is stored.
@@ -34,6 +39,10 @@ type RememberOptions struct {
 
 	// Importance sets the initial importance (0-1). Default: 0.5.
 	Importance *float64
+
+	// Scope tags the memory with a subject (user, session, agent) so a
+	// scoped recall can isolate it. Zero value stores it unscoped.
+	Scope Scope
 }
 
 // Scorer computes a final retrieval score combining similarity and importance.
@@ -47,6 +56,14 @@ type Manager struct {
 	embedder Embedder
 	store    Store
 	scorer   Scorer
+
+	consolidator  Consolidator
+	consolidation consolidationConfig
+
+	reranker Reranker
+	rerank   rerankConfig
+
+	eviction EvictionConfig
 }
 
 // ManagerOption configures the manager.
@@ -56,6 +73,43 @@ type ManagerOption func(*Manager)
 func WithScorer(scorer Scorer) ManagerOption {
 	return func(m *Manager) {
 		m.scorer = scorer
+	}
+}
+
+// WithConsolidator enables intelligent memory consolidation via
+// [Manager.Consolidate], which uses c to decide whether a new memory adds to,
+// updates or deletes the existing similar ones.
+func WithConsolidator(c Consolidator, opts ...ConsolidatorOption) ManagerOption {
+	return func(m *Manager) {
+		m.consolidator = c
+		m.consolidation = consolidationConfig{candidateLimit: 5, candidateThreshold: 0.7}
+		for _, opt := range opts {
+			opt(&m.consolidation)
+		}
+	}
+}
+
+// WithReranker reorders recall results with r, fetching extra candidates first
+// so a relevant memory ranked just outside the limit by vector similarity can
+// still be promoted.
+func WithReranker(r Reranker, opts ...RerankerOption) ManagerOption {
+	return func(m *Manager) {
+		m.reranker = r
+		m.rerank = rerankConfig{overFetch: 4}
+		for _, opt := range opts {
+			opt(&m.rerank)
+		}
+		if m.rerank.overFetch < 1 {
+			m.rerank.overFetch = 1
+		}
+	}
+}
+
+// WithEviction bounds how many memories are kept and how long, applied by
+// [Manager.Prune] (and automatically when EvictionConfig.AutoPrune is set).
+func WithEviction(cfg EvictionConfig) ManagerOption {
+	return func(m *Manager) {
+		m.eviction = cfg
 	}
 }
 
@@ -99,7 +153,7 @@ func (m *Manager) Remember(ctx context.Context, content string, memType MemoryTy
 		Content:     content,
 		Type:        memType,
 		Embedding:   embedding,
-		Metadata:    metadata,
+		Metadata:    opt.Scope.apply(metadata),
 		Importance:  importance,
 		AccessCount: 0,
 		CreatedAt:   now,
@@ -110,6 +164,9 @@ func (m *Manager) Remember(ctx context.Context, content string, memType MemoryTy
 		return nil, fmt.Errorf("memoryrails: store put failed: %w", err)
 	}
 
+	if err := m.maybeAutoPrune(ctx); err != nil {
+		return mem, err
+	}
 	return mem, nil
 }
 
@@ -130,14 +187,29 @@ func (m *Manager) Recall(ctx context.Context, query string, opts RecallOptions) 
 		threshold = 0.5
 	}
 
+	// Over-fetch when reranking so the reranker can promote a relevant result
+	// the vector search ranked just outside the limit.
+	fetch := limit
+	if m.reranker != nil {
+		fetch = limit * m.rerank.overFetch
+	}
+
 	results, err := m.store.Search(ctx, embedding, SearchOptions{
-		Limit:     limit,
+		Limit:     fetch,
 		Threshold: threshold,
 		Type:      opts.Type,
-		Metadata:  opts.Metadata,
+		Metadata:  opts.Scope.apply(opts.Metadata),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("memoryrails: search failed: %w", err)
+	}
+
+	// Rerank by relevance, then blend with the scorer and keep the top `limit`.
+	if m.reranker != nil {
+		results, err = m.reranker.Rerank(ctx, query, results)
+		if err != nil {
+			return nil, fmt.Errorf("memoryrails: rerank failed: %w", err)
+		}
 	}
 
 	// Apply scorer if set
@@ -145,6 +217,17 @@ func (m *Manager) Recall(ctx context.Context, query string, opts RecallOptions) 
 		now := time.Now()
 		for i := range results {
 			results[i].Similarity = m.scorer.Score(results[i], now)
+		}
+	}
+
+	// When reranking (or scoring on top of it) changed the order, sort by the
+	// final score and trim to the requested limit.
+	if m.reranker != nil {
+		sort.SliceStable(results, func(i, j int) bool {
+			return results[i].Similarity > results[j].Similarity
+		})
+		if len(results) > limit {
+			results = results[:limit]
 		}
 	}
 

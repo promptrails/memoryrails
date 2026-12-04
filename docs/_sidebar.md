@@ -6,3 +6,4 @@
 - [Scoping](scoping.md)
 - [Reranking](reranking.md)
 - [Eviction](eviction.md)
+- [Knowledge Graph](graph.md)

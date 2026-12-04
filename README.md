@@ -33,6 +33,7 @@ go get github.com/promptrails/memoryrails
 - **Scoping** — isolate memories by user, session or agent
 - **Reranking** — reorder recalls with a cross-encoder or provider rerank endpoint
 - **Eviction** — bound the store by TTL and capacity
+- **Knowledge graph** — extract entities/relations and expand recalls along them (graph-augmented retrieval; bring your own LLM)
 - **Access tracking** — automatic retrieval count and timestamp
 - **Framework independent** — works with any Go LLM library
 
@@ -71,6 +72,7 @@ go get github.com/promptrails/memoryrails
 | [Scoping](docs/scoping.md) | Isolate memories by user, session or agent |
 | [Reranking](docs/reranking.md) | Reorder recalls with a reranker |
 | [Eviction](docs/eviction.md) | TTL and capacity-bounded memory |
+| [Knowledge Graph](docs/graph.md) | Entity/relation extraction + graph-augmented recall |
 
 Full docs: [promptrails.github.io/memoryrails](https://promptrails.github.io/memoryrails)
 

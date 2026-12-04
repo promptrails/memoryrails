@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"sort"
 	"time"
 )
 
@@ -64,6 +63,10 @@ type Manager struct {
 	rerank   rerankConfig
 
 	eviction EvictionConfig
+
+	extractor EntityExtractor
+	graph     GraphStore
+	graphCfg  graphConfig
 }
 
 // ManagerOption configures the manager.
@@ -110,6 +113,22 @@ func WithReranker(r Reranker, opts ...RerankerOption) ManagerOption {
 func WithEviction(cfg EvictionConfig) ManagerOption {
 	return func(m *Manager) {
 		m.eviction = cfg
+	}
+}
+
+// WithGraph builds a knowledge graph alongside the vector store: every stored
+// memory is run through extractor to pull entities and relations into graph,
+// and [Manager.RecallGraph] then expands a recall along those relations. Both
+// are the caller's (extractor wraps an LLM; graph is any [GraphStore], such as
+// [NewInMemoryGraphStore]).
+func WithGraph(extractor EntityExtractor, graph GraphStore, opts ...GraphOption) ManagerOption {
+	return func(m *Manager) {
+		m.extractor = extractor
+		m.graph = graph
+		m.graphCfg = graphConfig{hops: 1, maxExpansion: 10}
+		for _, opt := range opts {
+			opt(&m.graphCfg)
+		}
 	}
 }
 
@@ -164,6 +183,9 @@ func (m *Manager) Remember(ctx context.Context, content string, memType MemoryTy
 		return nil, fmt.Errorf("memoryrails: store put failed: %w", err)
 	}
 
+	if err := m.populateGraph(ctx, mem); err != nil {
+		return mem, err
+	}
 	if err := m.maybeAutoPrune(ctx); err != nil {
 		return mem, err
 	}
@@ -212,7 +234,10 @@ func (m *Manager) Recall(ctx context.Context, query string, opts RecallOptions) 
 		}
 	}
 
-	// Apply scorer if set
+	// Apply scorer if set. The scorer rewrites Similarity but does not reorder,
+	// preserving the order it was given — the store's, or the reranker's when
+	// one ran. A reranker's returned order is authoritative, so it is never
+	// re-sorted (that would undo an order-only reranker).
 	if m.scorer != nil {
 		now := time.Now()
 		for i := range results {
@@ -220,15 +245,9 @@ func (m *Manager) Recall(ctx context.Context, query string, opts RecallOptions) 
 		}
 	}
 
-	// When reranking (or scoring on top of it) changed the order, sort by the
-	// final score and trim to the requested limit.
-	if m.reranker != nil {
-		sort.SliceStable(results, func(i, j int) bool {
-			return results[i].Similarity > results[j].Similarity
-		})
-		if len(results) > limit {
-			results = results[:limit]
-		}
+	// Trim the over-fetched candidates back to the requested limit.
+	if m.reranker != nil && len(results) > limit {
+		results = results[:limit]
 	}
 
 	// Update access tracking

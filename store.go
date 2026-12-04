@@ -9,6 +9,11 @@ type SearchResult struct {
 
 	// Similarity is the cosine similarity score (0-1).
 	Similarity float64
+
+	// GraphExpanded is true when the result was reached by walking the
+	// knowledge graph from a directly-matched memory, rather than by the
+	// similarity search itself. Only [Manager.RecallGraph] sets it.
+	GraphExpanded bool
 }
 
 // SearchOptions configures a similarity search.

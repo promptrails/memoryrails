@@ -5,19 +5,24 @@ import (
 	"testing"
 )
 
-// queryMatchReranker scores a result 1.0 when its content equals the query, and
-// 0.1 otherwise, so the exact match wins regardless of vector order.
+// queryMatchReranker moves the result whose content equals the query to the
+// front, as a real reranker reorders by relevance. It leaves Similarity alone,
+// so the test also covers an order-only reranker (whose order must be kept).
 type queryMatchReranker struct{}
 
 func (queryMatchReranker) Rerank(_ context.Context, query string, results []SearchResult) ([]SearchResult, error) {
-	for i := range results {
-		if results[i].Memory.Content == query {
-			results[i].Similarity = 1.0
-		} else {
-			results[i].Similarity = 0.1
+	reordered := make([]SearchResult, 0, len(results))
+	for _, r := range results {
+		if r.Memory.Content == query {
+			reordered = append(reordered, r)
 		}
 	}
-	return results, nil
+	for _, r := range results {
+		if r.Memory.Content != query {
+			reordered = append(reordered, r)
+		}
+	}
+	return reordered, nil
 }
 
 func TestRerankerReordersAndOverFetches(t *testing.T) {

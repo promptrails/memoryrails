@@ -100,18 +100,20 @@ func (m *Manager) Consolidate(ctx context.Context, content string, memType Memor
 	if len(opts) > 0 {
 		opt = opts[0]
 	}
-	scoped := opt.Scope.apply(metadata)
 
 	embedding, err := m.embedder.Embed(ctx, content)
 	if err != nil {
 		return nil, fmt.Errorf("memoryrails: embedding failed: %w", err)
 	}
 
+	// Find candidates by scope only, not the new memory's full metadata: a
+	// contradiction to reconcile is a similar memory in the same subject, even
+	// if it carries different provenance metadata (a different source, run, …).
 	existing, err := m.store.Search(ctx, embedding, SearchOptions{
 		Limit:     m.consolidation.candidateLimit,
 		Threshold: m.consolidation.candidateThreshold,
 		Type:      memType,
-		Metadata:  scoped,
+		Metadata:  opt.Scope.apply(nil),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("memoryrails: candidate search failed: %w", err)

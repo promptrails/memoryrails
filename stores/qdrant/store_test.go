@@ -4,6 +4,7 @@ package qdrant
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"testing"
 	"time"
@@ -20,6 +21,13 @@ func testURL() string {
 
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
+	// Start from a clean collection so tests do not pollute one another (the
+	// collection persists in Qdrant across runs). Mirrors the pgvector harness
+	// dropping its table.
+	req, _ := http.NewRequest(http.MethodDelete, testURL()+"/collections/memoryrails_test", nil)
+	if resp, err := http.DefaultClient.Do(req); err == nil {
+		resp.Body.Close()
+	}
 	store, err := New(testURL(), "memoryrails_test", 3)
 	if err != nil {
 		t.Fatalf("failed to create store: %v", err)

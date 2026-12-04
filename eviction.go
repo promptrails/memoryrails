@@ -90,10 +90,39 @@ func (m *Manager) Prune(ctx context.Context, opts ...PruneOptions) (int, error) 
 // prunePageSize is how many memories listAll fetches per page.
 const prunePageSize = 500
 
-// listAll pages through the store so eviction sees every memory, not just the
-// store's default first page. It collects the full set before any deletion, so
-// offsets are not shifted mid-collection.
+// Scroller is an optional [Store] capability: cursor-based traversal of every
+// stored memory. Eviction uses it instead of offset pagination on backends
+// whose listing is cursor-based (Qdrant), where a numeric offset cannot page
+// correctly. A store that does not implement it is paged by offset.
+//
+// Scroll returns a page of memories and the cursor for the next page; an empty
+// next cursor means the traversal is complete. The first call passes an empty
+// cursor.
+type Scroller interface {
+	Scroll(ctx context.Context, cursor string, limit int, memType MemoryType) (memories []*Memory, next string, err error)
+}
+
+// listAll collects every memory so eviction sees the whole store, not just the
+// store's default first page. It prefers a [Scroller] (cursor-based) and falls
+// back to offset pagination, collecting the full set before any deletion so the
+// traversal is not disturbed by deletes.
 func (m *Manager) listAll(ctx context.Context, memType MemoryType) ([]*Memory, error) {
+	if sc, ok := m.store.(Scroller); ok {
+		var all []*Memory
+		cursor := ""
+		for {
+			page, next, err := sc.Scroll(ctx, cursor, prunePageSize, memType)
+			if err != nil {
+				return nil, fmt.Errorf("memoryrails: scroll for prune failed: %w", err)
+			}
+			all = append(all, page...)
+			if next == "" {
+				return all, nil
+			}
+			cursor = next
+		}
+	}
+
 	var all []*Memory
 	for offset := 0; ; offset += prunePageSize {
 		page, err := m.store.List(ctx, ListOptions{Type: memType, Limit: prunePageSize, Offset: offset})

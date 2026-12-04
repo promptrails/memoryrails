@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,17 @@ import (
 
 	"github.com/promptrails/memoryrails"
 )
+
+// statusError carries an HTTP status from a Qdrant API error, so callers can
+// distinguish a 404 (not found) from a real failure.
+type statusError struct {
+	code int
+	body string
+}
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("qdrant store: API error (status %d): %s", e.code, e.body)
+}
 
 // Store implements memoryrails.Store using Qdrant's REST API.
 type Store struct {
@@ -92,6 +104,11 @@ func (s *Store) Get(ctx context.Context, id string) (*memoryrails.Memory, error)
 	resp, err := s.request(ctx, http.MethodGet,
 		fmt.Sprintf("/collections/%s/points/%s", s.collection, toUUID(id)), nil)
 	if err != nil {
+		// A missing point is not found, not a failure (Store.Get contract).
+		var se *statusError
+		if errors.As(err, &se) && se.code == http.StatusNotFound {
+			return nil, nil
+		}
 		return nil, err
 	}
 
@@ -119,15 +136,23 @@ func (s *Store) Search(ctx context.Context, embedding []float32, opts memoryrail
 		threshold = 0.5
 	}
 
+	must, residual := qdrantFilter(opts.Type, opts.Metadata)
+
+	// Structured filters Qdrant cannot express are applied in Go afterwards, so
+	// over-fetch to leave room for what is filtered out.
+	fetch := limit
+	if len(residual) > 0 {
+		fetch = limit * 4
+	}
+
 	body := map[string]interface{}{
 		"vector":          embedding,
-		"limit":           limit,
+		"limit":           fetch,
 		"score_threshold": threshold,
 		"with_payload":    true,
 		"with_vector":     true,
 	}
-
-	if must := searchMust(opts.Type, opts.Metadata); len(must) > 0 {
+	if len(must) > 0 {
 		body["filter"] = map[string]interface{}{"must": must}
 	}
 
@@ -149,11 +174,15 @@ func (s *Store) Search(ctx context.Context, embedding []float32, opts memoryrail
 		return nil, fmt.Errorf("qdrant store: parse error: %w", err)
 	}
 
-	results := make([]memoryrails.SearchResult, len(result.Result))
-	for i, r := range result.Result {
-		results[i] = memoryrails.SearchResult{
-			Memory:     payloadToMemory(r.ID, r.Vector, r.Payload),
-			Similarity: r.Score,
+	results := make([]memoryrails.SearchResult, 0, len(result.Result))
+	for _, r := range result.Result {
+		mem := payloadToMemory(r.ID, r.Vector, r.Payload)
+		if len(residual) > 0 && !matchResidual(mem.Metadata, residual) {
+			continue
+		}
+		results = append(results, memoryrails.SearchResult{Memory: mem, Similarity: r.Score})
+		if len(results) >= limit {
+			break
 		}
 	}
 
@@ -206,6 +235,70 @@ func (s *Store) List(ctx context.Context, opts memoryrails.ListOptions) ([]*memo
 	}
 
 	return memories, nil
+}
+
+var _ memoryrails.Scroller = (*Store)(nil)
+
+// Scroll traverses every point with Qdrant's cursor (next_page_offset), which is
+// the correct way to page a Qdrant collection — its scroll offset is a point ID,
+// not a row count, so numeric-offset paging repeats the first page. It is what
+// eviction uses to see the whole collection.
+func (s *Store) Scroll(ctx context.Context, cursor string, limit int, memType memoryrails.MemoryType) ([]*memoryrails.Memory, string, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	body := map[string]interface{}{
+		"limit":        limit,
+		"with_payload": true,
+		"with_vector":  true,
+	}
+	if cursor != "" {
+		body["offset"] = cursor
+	}
+	if memType != "" {
+		body["filter"] = map[string]interface{}{
+			"must": []map[string]interface{}{
+				{"key": "type", "match": map[string]interface{}{"value": string(memType)}},
+			},
+		}
+	}
+
+	resp, err := s.request(ctx, http.MethodPost,
+		fmt.Sprintf("/collections/%s/points/scroll", s.collection), body)
+	if err != nil {
+		return nil, "", err
+	}
+
+	var result struct {
+		Result struct {
+			Points []struct {
+				ID      string                 `json:"id"`
+				Vector  []float32              `json:"vector"`
+				Payload map[string]interface{} `json:"payload"`
+			} `json:"points"`
+			NextPageOffset json.RawMessage `json:"next_page_offset"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(resp, &result); err != nil {
+		return nil, "", fmt.Errorf("qdrant store: parse error: %w", err)
+	}
+
+	memories := make([]*memoryrails.Memory, len(result.Result.Points))
+	for i, p := range result.Result.Points {
+		memories[i] = payloadToMemory(p.ID, p.Vector, p.Payload)
+	}
+
+	next := ""
+	if raw := result.Result.NextPageOffset; len(raw) > 0 && string(raw) != "null" {
+		// A point ID: a quoted string (our UUIDs) or a bare number.
+		var sid string
+		if json.Unmarshal(raw, &sid) == nil {
+			next = sid
+		} else {
+			next = string(raw)
+		}
+	}
+	return memories, next, nil
 }
 
 func (s *Store) Delete(ctx context.Context, id string) error {
@@ -261,7 +354,7 @@ func (s *Store) request(ctx context.Context, method, path string, body interface
 	respBody, _ := io.ReadAll(resp.Body)
 
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("qdrant store: API error (status %d): %s", resp.StatusCode, string(respBody))
+		return nil, &statusError{code: resp.StatusCode, body: string(respBody)}
 	}
 
 	return respBody, nil
@@ -274,22 +367,73 @@ func toUUID(id string) string {
 		h[0:4], h[4:6], h[6:8], h[8:10], h[10:16])
 }
 
-// searchMust builds the Qdrant filter "must" conditions for a type and
-// metadata filter. Metadata is stored under "meta_"-prefixed payload keys (see
-// Put), so each filter key is matched there.
-func searchMust(memType memoryrails.MemoryType, metadata map[string]any) []map[string]interface{} {
-	var must []map[string]interface{}
+// qdrantFilter splits a type and metadata filter into Qdrant "must" conditions
+// (for values Qdrant can match natively) and a residual metadata map for values
+// it cannot express — nested maps or slices — which the caller filters in Go.
+// Metadata is stored under "meta_"-prefixed payload keys (see Put).
+func qdrantFilter(memType memoryrails.MemoryType, metadata map[string]any) (must []map[string]interface{}, residual map[string]any) {
 	if memType != "" {
 		must = append(must, map[string]interface{}{
 			"key": "type", "match": map[string]interface{}{"value": string(memType)},
 		})
 	}
 	for k, v := range metadata {
-		must = append(must, map[string]interface{}{
-			"key": "meta_" + k, "match": map[string]interface{}{"value": v},
-		})
+		if cond, ok := scalarCondition("meta_"+k, v); ok {
+			must = append(must, cond)
+			continue
+		}
+		if residual == nil {
+			residual = make(map[string]any)
+		}
+		residual[k] = v
 	}
-	return must
+	return must, residual
+}
+
+// scalarCondition builds a Qdrant condition for a scalar value. Qdrant's
+// match.value takes only strings and booleans; numbers are matched with a range
+// (gte==lte) so every numeric type — and a value stored as a float but filtered
+// as an int, or vice versa — compares correctly. Non-scalars return false.
+func scalarCondition(key string, v any) (map[string]interface{}, bool) {
+	switch val := v.(type) {
+	case string:
+		return map[string]interface{}{"key": key, "match": map[string]interface{}{"value": val}}, true
+	case bool:
+		return map[string]interface{}{"key": key, "match": map[string]interface{}{"value": val}}, true
+	case int:
+		return numericRange(key, float64(val)), true
+	case int32:
+		return numericRange(key, float64(val)), true
+	case int64:
+		return numericRange(key, float64(val)), true
+	case float32:
+		return numericRange(key, float64(val)), true
+	case float64:
+		return numericRange(key, val), true
+	default:
+		return nil, false
+	}
+}
+
+func numericRange(key string, v float64) map[string]interface{} {
+	return map[string]interface{}{"key": key, "range": map[string]interface{}{"gte": v, "lte": v}}
+}
+
+// matchResidual reports whether memMeta contains every residual key with a
+// JSON-equal value, for the structured filters Qdrant cannot express.
+func matchResidual(memMeta, residual map[string]any) bool {
+	for k, want := range residual {
+		got, ok := memMeta[k]
+		if !ok {
+			return false
+		}
+		ba, err1 := json.Marshal(got)
+		bb, err2 := json.Marshal(want)
+		if err1 != nil || err2 != nil || !bytes.Equal(ba, bb) {
+			return false
+		}
+	}
+	return true
 }
 
 func payloadToMemory(id string, vector []float32, payload map[string]interface{}) *memoryrails.Memory {

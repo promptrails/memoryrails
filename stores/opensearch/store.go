@@ -240,6 +240,60 @@ func (s *Store) List(ctx context.Context, opts memoryrails.ListOptions) ([]*memo
 	return memories, nil
 }
 
+var _ memoryrails.Scroller = (*Store)(nil)
+
+// Scroll traverses every document with the Scroll API, which is not bound by
+// index.max_result_window the way from/size paging is — so eviction can scan a
+// large index that deep offset paging could not reach. The cursor is the
+// _scroll_id; the first call passes an empty cursor.
+func (s *Store) Scroll(ctx context.Context, cursor string, limit int, memType memoryrails.MemoryType) ([]*memoryrails.Memory, string, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+
+	var resp []byte
+	var err error
+	if cursor == "" {
+		query := map[string]any{"match_all": map[string]any{}}
+		if filters := termFilters(memType, nil); len(filters) > 0 {
+			query = map[string]any{"bool": map[string]any{"filter": filters}}
+		}
+		body := map[string]any{"size": limit, "query": query}
+		resp, err = s.request(ctx, http.MethodPost, fmt.Sprintf("/%s/_search?scroll=1m", s.index), body)
+	} else {
+		body := map[string]any{"scroll": "1m", "scroll_id": cursor}
+		resp, err = s.request(ctx, http.MethodPost, "/_search/scroll", body)
+	}
+	if err != nil {
+		return nil, "", err
+	}
+
+	var parsed struct {
+		ScrollID string `json:"_scroll_id"`
+		Hits     struct {
+			Hits []struct {
+				ID     string         `json:"_id"`
+				Source map[string]any `json:"_source"`
+			} `json:"hits"`
+		} `json:"hits"`
+	}
+	if err := json.Unmarshal(resp, &parsed); err != nil {
+		return nil, "", fmt.Errorf("opensearch store: parse scroll response: %w", err)
+	}
+
+	memories := make([]*memoryrails.Memory, len(parsed.Hits.Hits))
+	for i, h := range parsed.Hits.Hits {
+		memories[i] = sourceToMemory(h.ID, h.Source)
+	}
+
+	// An empty page ends the traversal (and the caller can stop scrolling).
+	next := parsed.ScrollID
+	if len(memories) == 0 {
+		next = ""
+	}
+	return memories, next, nil
+}
+
 func (s *Store) Delete(ctx context.Context, id string) error {
 	_, err := s.request(ctx, http.MethodDelete,
 		fmt.Sprintf("/%s/_doc/%s", s.index, url.PathEscape(id)), nil)
@@ -348,7 +402,15 @@ func termFilters(memType memoryrails.MemoryType, metadata map[string]any) []map[
 		filters = append(filters, map[string]any{"term": map[string]any{"type": string(memType)}})
 	}
 	for k, v := range metadata {
-		filters = append(filters, map[string]any{"term": map[string]any{"metadata." + k: v}})
+		field := "metadata." + k
+		// A dynamically-mapped string is analyzed text; its exact-match form is
+		// the ".keyword" subfield. Without this a scope value like "alice-eu"
+		// is tokenized and a term query mismatches or over-matches. Non-string
+		// values are mapped as their scalar type and matched directly.
+		if _, isString := v.(string); isString {
+			field += ".keyword"
+		}
+		filters = append(filters, map[string]any{"term": map[string]any{field: v}})
 	}
 	return filters
 }

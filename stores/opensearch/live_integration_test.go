@@ -5,8 +5,10 @@ package opensearch
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/promptrails/memoryrails"
@@ -111,5 +113,40 @@ func TestLiveSearchAfterPaginates(t *testing.T) {
 	}
 	if len(seen) != n {
 		t.Errorf("search_after missed documents: saw %d of %d", len(seen), n)
+	}
+}
+
+func TestExistingIndexGetsMappingApplied(t *testing.T) {
+	url := liveURL()
+	// Drop, then create an OLD-style index with no `id` field and no metadata
+	// keyword template.
+	delReq, _ := http.NewRequest(http.MethodDelete, url+"/"+liveIndex, nil)
+	if resp, err := http.DefaultClient.Do(delReq); err == nil {
+		resp.Body.Close()
+	}
+	oldMapping := `{"settings":{"index":{"knn":true}},"mappings":{"properties":{"content":{"type":"text"},"created_at":{"type":"date"}}}}`
+	putReq, _ := http.NewRequest(http.MethodPut, url+"/"+liveIndex, strings.NewReader(oldMapping))
+	putReq.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(putReq)
+	if err != nil {
+		t.Fatalf("create old index: %v", err)
+	}
+	resp.Body.Close()
+
+	// New on an existing index must apply the new mapping (id + template).
+	if _, err := New(url, liveIndex, 3, WithRegion("us-east-1"), WithStaticCredentials("local", "local", ""), WithService("es")); err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	getReq, _ := http.NewRequest(http.MethodGet, url+"/"+liveIndex+"/_mapping", nil)
+	resp, err = http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatalf("get mapping: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	m := string(body)
+	if !strings.Contains(m, `"id"`) || !strings.Contains(m, "dynamic_templates") {
+		t.Errorf("existing index was not migrated (no id/template): %s", m)
 	}
 }

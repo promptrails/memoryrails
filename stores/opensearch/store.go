@@ -359,14 +359,37 @@ func (s *Store) ensureIndex(dims int) error {
 			},
 		},
 	}
-	// Ignore "already exists" errors, mirroring the qdrant store.
 	if _, err := s.request(context.Background(), http.MethodPut, "/"+s.index, body); err != nil {
 		if isAlreadyExists(err) {
-			return nil
+			// The index predates this mapping (e.g. created by an older version
+			// without `id` or the metadata keyword template). Apply the mapping
+			// so new writes sort and filter correctly. Existing fields keep
+			// their mapping; a pre-existing index with analyzed metadata may
+			// need a reindex for its old documents.
+			return s.updateMapping()
 		}
 		return err
 	}
 	return nil
+}
+
+// updateMapping applies the id field and metadata keyword template to an
+// already-existing index (idempotent).
+func (s *Store) updateMapping() error {
+	body := map[string]any{
+		"dynamic_templates": []map[string]any{
+			{"metadata_strings": map[string]any{
+				"path_match":         "metadata.*",
+				"match_mapping_type": "string",
+				"mapping":            map[string]any{"type": "keyword"},
+			}},
+		},
+		"properties": map[string]any{
+			"id": map[string]any{"type": "keyword"},
+		},
+	}
+	_, err := s.request(context.Background(), http.MethodPut, "/"+s.index+"/_mapping", body)
+	return err
 }
 
 func (s *Store) request(ctx context.Context, method, path string, body any) ([]byte, error) {

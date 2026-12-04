@@ -167,3 +167,23 @@ func TestResidualOverFetchEscalates(t *testing.T) {
 		t.Errorf("escalating over-fetch should surface the single matching memory, got %+v", res)
 	}
 }
+
+func TestDottedMetadataKey(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	emb := []float32{1, 0, 0}
+	if err := s.Put(ctx, &memoryrails.Memory{ID: "q-dot", Content: "c", Type: memoryrails.TypeFact, Embedding: emb, Metadata: map[string]any{"source.id": "m-1"}}); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	// A dotted key must be matched (via Go-side residual filtering), not treated
+	// as a Qdrant nested path.
+	res, err := s.Search(ctx, emb, memoryrails.SearchOptions{
+		Metadata: map[string]any{"source.id": "m-1"}, Threshold: 0.1, Limit: 10,
+	})
+	if err != nil {
+		t.Fatalf("dotted-key search: %v", err)
+	}
+	if len(res) != 1 || res[0].Memory.ID != "q-dot" {
+		t.Errorf("dotted metadata key should match, got %+v", res)
+	}
+}

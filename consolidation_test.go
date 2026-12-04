@@ -2,9 +2,34 @@ package memoryrails
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 )
+
+type failingExtractor struct{}
+
+func (failingExtractor) Extract(context.Context, string) (Extraction, error) {
+	return Extraction{}, errors.New("extract boom")
+}
+
+func TestConsolidateReportsPartialAddOnGraphError(t *testing.T) {
+	store := newRecordingStore()
+	con := &scriptedConsolidator{decisions: []Decision{{Action: ActionAdd, Content: "new"}}}
+	mgr := NewManager(&mockEmbedder{vector: []float32{1, 0}, dim: 2}, store,
+		WithConsolidator(con), WithGraph(failingExtractor{}, NewInMemoryGraphStore()))
+
+	res, err := mgr.Consolidate(context.Background(), "x", TypeFact, nil)
+	if err == nil {
+		t.Fatal("a failing extractor should surface an error")
+	}
+	if len(res.Added) != 1 {
+		t.Fatalf("the persisted add must be reported despite the graph error, got %d", len(res.Added))
+	}
+	if _, ok := store.memories[res.Added[0].ID]; !ok {
+		t.Error("the reported add should actually be stored")
+	}
+}
 
 // scriptedConsolidator returns a fixed set of decisions and records what it saw.
 type scriptedConsolidator struct {

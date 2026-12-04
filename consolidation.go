@@ -157,10 +157,14 @@ func (m *Manager) Consolidate(ctx context.Context, content string, memType Memor
 			// autoPrune is deferred to the end of the batch (below), so an add
 			// cannot evict a memory a later delete would have made room for.
 			added, err := m.remember(ctx, text, memType, metadata, addOpt, false)
+			// The memory may be persisted even when graph population then fails;
+			// record it so the caller can see (and clean up) the partial write.
+			if added != nil {
+				result.Added = append(result.Added, added)
+			}
 			if err != nil {
 				return result, err
 			}
-			result.Added = append(result.Added, added)
 		case ActionUpdate:
 			updated, err := m.updateContent(ctx, d.ID, d.Content)
 			if err != nil {

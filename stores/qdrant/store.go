@@ -411,7 +411,10 @@ func qdrantFilter(memType memoryrails.MemoryType, metadata map[string]any) (must
 		})
 	}
 	for k, v := range metadata {
-		if cond, ok := scalarCondition("meta_"+k, v); ok {
+		// A dotted key is stored as a literal payload key ("meta_source.id") but
+		// Qdrant reads a dot in a filter key as a nested path, so it would never
+		// match — filter such keys in Go instead.
+		if cond, ok := scalarCondition("meta_"+k, v); ok && !strings.Contains(k, ".") {
 			must = append(must, cond)
 			continue
 		}

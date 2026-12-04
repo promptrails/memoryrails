@@ -1,7 +1,9 @@
 package inmemory
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"math"
 	"sort"
 	"sync"
@@ -112,12 +114,16 @@ func (s *Store) List(_ context.Context, opts memoryrails.ListOptions) ([]*memory
 		all = append(all, &cpy)
 	}
 
-	// Sort by created_at
+	// Sort by created_at, with ID as a unique tie-breaker so the order is
+	// stable across calls (paginating eviction relies on a deterministic order).
 	sort.Slice(all, func(i, j int) bool {
-		if opts.Descending {
-			return all[i].CreatedAt.After(all[j].CreatedAt)
+		if !all[i].CreatedAt.Equal(all[j].CreatedAt) {
+			if opts.Descending {
+				return all[i].CreatedAt.After(all[j].CreatedAt)
+			}
+			return all[i].CreatedAt.Before(all[j].CreatedAt)
 		}
-		return all[i].CreatedAt.Before(all[j].CreatedAt)
+		return all[i].ID < all[j].ID
 	})
 
 	// Apply offset
@@ -181,9 +187,22 @@ func matchMetadata(memMeta, filterMeta map[string]any) bool {
 		return false
 	}
 	for k, v := range filterMeta {
-		if memMeta[k] != v {
+		got, ok := memMeta[k]
+		if !ok || !jsonEqual(got, v) {
 			return false
 		}
 	}
 	return true
+}
+
+// jsonEqual compares two metadata values by their JSON encoding, so an int
+// filter matches a float64-decoded value and nested maps/slices compare by
+// value instead of panicking on an incomparable interface.
+func jsonEqual(a, b any) bool {
+	ba, err1 := json.Marshal(a)
+	bb, err2 := json.Marshal(b)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return bytes.Equal(ba, bb)
 }

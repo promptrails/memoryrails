@@ -8,6 +8,7 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 
 	"github.com/promptrails/memoryrails"
+	"github.com/promptrails/memoryrails/stores/inmemory"
 	"github.com/promptrails/memoryrails/stores/sqlite"
 )
 
@@ -67,5 +68,25 @@ func TestScopeIsolatesInSQLiteStore(t *testing.T) {
 	}
 	if res[0].Memory.Content != "alice likes tea" {
 		t.Errorf("leaked another user's memory: %q", res[0].Memory.Content)
+	}
+}
+
+// TestStructuredMetadataDoesNotPanic covers recalling with a nested metadata
+// value against the in-memory store, which used to panic comparing slices with
+// interface inequality.
+func TestStructuredMetadataDoesNotPanic(t *testing.T) {
+	mgr := memoryrails.NewManager(sameVecEmbedder{}, inmemory.New())
+	ctx := context.Background()
+	md := map[string]any{"tags": []any{"a", "b"}}
+
+	if _, err := mgr.Remember(ctx, "tagged memory", memoryrails.TypeFact, md); err != nil {
+		t.Fatalf("remember: %v", err)
+	}
+	res, err := mgr.Recall(ctx, "q", memoryrails.RecallOptions{Metadata: md, Threshold: 0.1})
+	if err != nil {
+		t.Fatalf("recall with structured metadata: %v", err)
+	}
+	if len(res) != 1 {
+		t.Errorf("expected the tagged memory back, got %d", len(res))
 	}
 }

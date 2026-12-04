@@ -42,3 +42,17 @@ mgr.Prune(ctx, memoryrails.PruneOptions{
 Set `AutoPrune: true` to run `Prune` after each `Remember`/`Consolidate`.
 It is off by default because pruning scans the store; for a large store prefer
 calling `Prune` on a schedule.
+
+## Known limitations (OpenSearch)
+
+These are narrow, OpenSearch-only edges tracked for a later release:
+
+- **Legacy indexes**: an index created before v0.4.0 has documents without the
+  `id` field eviction pages by. The mapping is applied on open (new writes are
+  fine), but existing documents are not backfilled, so pruning can miss old
+  documents that share a `created_at`. Reindex a pre-0.4.0 index to be safe.
+- **Refresh lag**: `Recall` updates access timestamps with a write that is not
+  immediately visible to search, while pruning scans via search. A prune run in
+  the sub-second window after a recall can act on a stale timestamp and evict a
+  memory that was just accessed. Space scheduled pruning away from read bursts,
+  or rely on `MaxMemories` (importance-based) rather than a tight `TTL`.

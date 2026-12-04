@@ -36,3 +36,12 @@ agents. An entirely empty `Scope` recalls across everything, exactly as before.
 Scoping also narrows [consolidation](consolidation.md) (a candidate is only
 reconciled against the same subject's memories) and [eviction](eviction.md)
 (`Prune` can run within one subject).
+
+## Known limitation (Qdrant metadata filters)
+
+Scope values are strings and are pushed to Qdrant natively, so scope isolation
+is unaffected. But a **structured** metadata filter (a map/slice value) or a
+metadata key containing a dot is applied in Go over the first 10,000 vector
+hits; a match ranked beyond that ceiling in a very large collection can be
+missed. String, number and boolean metadata filters — and all scope filters —
+are not affected. Tracked for a later release.

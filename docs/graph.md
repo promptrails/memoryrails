@@ -69,6 +69,12 @@ source memories.
 
 ## Scope
 
+Graph expansion honors the recall's own filters: a memory reached through a
+shared entity is only returned when it passes the same `Scope`, `Type` and
+`Metadata` as the `RecallGraph` call, so a scoped recall never leaks another
+subject's memories across a shared entity. Expanded memories are access-tracked
+like direct matches (unless `UpdateAccess: false`).
+
 Graph population runs on `Remember` (and on a consolidation `add`). Updating or
 deleting a memory does not currently re-sync its graph relations, but a deleted
 memory is never surfaced by `RecallGraph` (it is fetched fresh from the store and

@@ -99,6 +99,63 @@ func TestRecallGraphExpandsAlongRelations(t *testing.T) {
 	}
 }
 
+func TestRecallGraphRespectsScopeOnExpansion(t *testing.T) {
+	store := newRecordingStore()
+	graph := NewInMemoryGraphStore()
+	ext := &scriptedExtractor{byContent: map[string]Extraction{
+		"alice works at acme": {Relations: []Relation{{Subject: "alice", Predicate: "at", Object: "acme"}}},
+		"bob works at acme":   {Relations: []Relation{{Subject: "bob", Predicate: "at", Object: "acme"}}},
+	}}
+	mgr := NewManager(&mockEmbedder{vector: []float32{1, 0}, dim: 2}, store, WithGraph(ext, graph))
+	ctx := context.Background()
+
+	m1, _ := mgr.Remember(ctx, "alice works at acme", TypeFact, nil, RememberOptions{Scope: Scope{UserID: "alice"}})
+	if _, err := mgr.Remember(ctx, "bob works at acme", TypeFact, nil, RememberOptions{Scope: Scope{UserID: "bob"}}); err != nil {
+		t.Fatalf("remember bob: %v", err)
+	}
+
+	// alice's recall matches m1; m1 and bob's memory share the "acme" entity.
+	store.searchReturns = []SearchResult{{Memory: store.memories[m1.ID], Similarity: 0.95}}
+
+	results, err := mgr.RecallGraph(ctx, "where does alice work?", RecallOptions{
+		Scope: Scope{UserID: "alice"}, Limit: 5, Threshold: 0.1,
+	})
+	if err != nil {
+		t.Fatalf("RecallGraph: %v", err)
+	}
+	for _, r := range results {
+		if r.Memory.Metadata[scopeUserKey] == "bob" {
+			t.Fatalf("scoped RecallGraph leaked bob's memory through a shared entity: %+v", r.Memory)
+		}
+	}
+	if len(results) != 1 {
+		t.Errorf("expected only alice's memory, got %d", len(results))
+	}
+}
+
+func TestRecallGraphTracksAccessOnExpanded(t *testing.T) {
+	store := newRecordingStore()
+	graph := NewInMemoryGraphStore()
+	ext := &scriptedExtractor{byContent: map[string]Extraction{
+		"alice works at acme":   {Relations: []Relation{{Subject: "alice", Predicate: "at", Object: "acme"}}},
+		"acme is based in bonn": {Relations: []Relation{{Subject: "acme", Predicate: "in", Object: "bonn"}}},
+	}}
+	mgr := NewManager(&mockEmbedder{vector: []float32{1, 0}, dim: 2}, store, WithGraph(ext, graph))
+	ctx := context.Background()
+
+	m1, _ := mgr.Remember(ctx, "alice works at acme", TypeFact, nil)
+	m2, _ := mgr.Remember(ctx, "acme is based in bonn", TypeFact, nil)
+	store.searchReturns = []SearchResult{{Memory: store.memories[m1.ID], Similarity: 0.95}}
+
+	before := store.memories[m2.ID].AccessCount
+	if _, err := mgr.RecallGraph(ctx, "q", RecallOptions{Limit: 5, Threshold: 0.1}); err != nil {
+		t.Fatalf("RecallGraph: %v", err)
+	}
+	if store.memories[m2.ID].AccessCount != before+1 {
+		t.Errorf("graph-expanded memory should be access-tracked: before=%d after=%d", before, store.memories[m2.ID].AccessCount)
+	}
+}
+
 func TestParseExtraction(t *testing.T) {
 	raw := "```json\n{\"entities\":[{\"id\":\"alice\",\"name\":\"Alice\"}],\"relations\":[{\"subject\":\"alice\",\"predicate\":\"likes\",\"object\":\"tea\"}]}\n```"
 	ex, err := ParseExtraction([]byte(raw))

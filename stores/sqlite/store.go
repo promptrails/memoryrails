@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -271,16 +272,29 @@ func buildMemory(id, content, memType string, embStr, metaStr, lastAccessStr sql
 }
 
 // matchMeta reports whether memMeta contains every key/value in filterMeta.
+// Equality is JSON-structural, so an int filter matches a float64 decoded from
+// JSON and nested maps/slices compare by value instead of panicking on an
+// incomparable interface.
 func matchMeta(memMeta, filterMeta map[string]any) bool {
 	if len(filterMeta) == 0 {
 		return true
 	}
 	for k, v := range filterMeta {
-		if memMeta[k] != v {
+		got, ok := memMeta[k]
+		if !ok || !jsonEqual(got, v) {
 			return false
 		}
 	}
 	return true
+}
+
+func jsonEqual(a, b any) bool {
+	ba, err1 := json.Marshal(a)
+	bb, err2 := json.Marshal(b)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return bytes.Equal(ba, bb)
 }
 
 func cosineSimilarity(a, b []float32) float64 {

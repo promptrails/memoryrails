@@ -82,6 +82,58 @@ func TestConsolidateIgnoresTargetsOutsideCandidates(t *testing.T) {
 	}
 }
 
+func TestConsolidateMultipleAddsGetDistinctIDs(t *testing.T) {
+	store := newRecordingStore()
+	con := &scriptedConsolidator{decisions: []Decision{
+		{Action: ActionAdd, Content: "first"},
+		{Action: ActionAdd, Content: "second"},
+	}}
+	mgr := NewManager(&mockEmbedder{vector: []float32{1, 0}, dim: 2}, store, WithConsolidator(con))
+
+	// A caller-supplied ID must not make the two adds collide (upsert).
+	res, err := mgr.Consolidate(context.Background(), "x", TypeFact, nil, RememberOptions{ID: "fixed"})
+	if err != nil {
+		t.Fatalf("Consolidate: %v", err)
+	}
+	if len(res.Added) != 2 {
+		t.Fatalf("expected 2 adds, got %d", len(res.Added))
+	}
+	if res.Added[0].ID == res.Added[1].ID {
+		t.Error("multiple adds reused the same ID and overwrote each other")
+	}
+	if len(store.memories) != 2 {
+		t.Errorf("expected 2 stored memories, got %d", len(store.memories))
+	}
+}
+
+func TestConsolidateDefersPruneUntilBatchEnds(t *testing.T) {
+	store := newRecordingStore()
+	a := &Memory{ID: "A", Content: "a", Importance: 0.9}
+	b := &Memory{ID: "B", Content: "b", Importance: 0.1}
+	store.memories["A"] = a
+	store.memories["B"] = b
+	store.searchReturns = []SearchResult{{Memory: a, Similarity: 0.95}, {Memory: b, Similarity: 0.9}}
+
+	// Add one, then delete A. With capacity 2 and pruning deferred to the end,
+	// the batch ends at {B, new} = 2, so nothing is evicted and B survives.
+	con := &scriptedConsolidator{decisions: []Decision{
+		{Action: ActionAdd, Content: "new"},
+		{Action: ActionDelete, ID: "A"},
+	}}
+	mgr := NewManager(&mockEmbedder{vector: []float32{1, 0}, dim: 2}, store,
+		WithConsolidator(con), WithEviction(EvictionConfig{MaxMemories: 2, AutoPrune: true}))
+
+	if _, err := mgr.Consolidate(context.Background(), "x", TypeFact, nil); err != nil {
+		t.Fatalf("Consolidate: %v", err)
+	}
+	if _, ok := store.memories["B"]; !ok {
+		t.Error("B was wrongly evicted by a mid-batch prune a later delete made room for")
+	}
+	if len(store.memories) != 2 {
+		t.Errorf("expected 2 memories after the batch, got %d", len(store.memories))
+	}
+}
+
 func TestConsolidateRequiresConsolidator(t *testing.T) {
 	mgr := NewManager(&mockEmbedder{vector: []float32{1, 0}, dim: 2}, newRecordingStore())
 	if _, err := mgr.Consolidate(context.Background(), "x", TypeFact, nil); err == nil {

@@ -129,6 +129,7 @@ func (m *Manager) Consolidate(ctx context.Context, content string, memType Memor
 	}
 
 	result := &ConsolidationResult{Decisions: decisions}
+	customIDUsed := false
 	for _, d := range decisions {
 		// An update/delete may only touch a memory that was offered as a
 		// candidate, so a consolidator cannot reach outside the scope/type it
@@ -142,7 +143,18 @@ func (m *Manager) Consolidate(ctx context.Context, content string, memType Memor
 			if text == "" {
 				text = content
 			}
-			added, err := m.Remember(ctx, text, memType, metadata, opt)
+			// A fixed opt.ID can serve only one add; later adds get a fresh ID
+			// so they are not silently upserted over the first.
+			addOpt := opt
+			if customIDUsed {
+				addOpt.ID = ""
+			}
+			if opt.ID != "" {
+				customIDUsed = true
+			}
+			// autoPrune is deferred to the end of the batch (below), so an add
+			// cannot evict a memory a later delete would have made room for.
+			added, err := m.remember(ctx, text, memType, metadata, addOpt, false)
 			if err != nil {
 				return result, err
 			}

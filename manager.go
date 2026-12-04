@@ -146,14 +146,19 @@ func NewManager(embedder Embedder, store Store, opts ...ManagerOption) *Manager 
 
 // Remember stores a new memory. The content is embedded automatically.
 func (m *Manager) Remember(ctx context.Context, content string, memType MemoryType, metadata map[string]any, opts ...RememberOptions) (*Memory, error) {
-	embedding, err := m.embedder.Embed(ctx, content)
-	if err != nil {
-		return nil, fmt.Errorf("memoryrails: embedding failed: %w", err)
-	}
-
 	var opt RememberOptions
 	if len(opts) > 0 {
 		opt = opts[0]
+	}
+	return m.remember(ctx, content, memType, metadata, opt, true)
+}
+
+// remember is the core store path. autoPrune is suppressed by Consolidate, which
+// prunes once after its whole decision batch rather than per add.
+func (m *Manager) remember(ctx context.Context, content string, memType MemoryType, metadata map[string]any, opt RememberOptions, autoPrune bool) (*Memory, error) {
+	embedding, err := m.embedder.Embed(ctx, content)
+	if err != nil {
+		return nil, fmt.Errorf("memoryrails: embedding failed: %w", err)
 	}
 
 	id := opt.ID
@@ -186,8 +191,10 @@ func (m *Manager) Remember(ctx context.Context, content string, memType MemoryTy
 	if err := m.populateGraph(ctx, mem); err != nil {
 		return mem, err
 	}
-	if err := m.maybeAutoPrune(ctx); err != nil {
-		return mem, err
+	if autoPrune {
+		if err := m.maybeAutoPrune(ctx); err != nil {
+			return mem, err
+		}
 	}
 	return mem, nil
 }

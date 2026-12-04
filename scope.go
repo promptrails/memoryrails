@@ -1,5 +1,10 @@
 package memoryrails
 
+import (
+	"bytes"
+	"encoding/json"
+)
+
 // Scope isolates memories by subject — a user, a session, an agent — so a
 // recall sees only the memories that belong to the same subject. It is carried
 // as reserved metadata keys, so every store filters on it with the metadata
@@ -47,4 +52,28 @@ func (s Scope) apply(md map[string]any) map[string]any {
 		out[scopeAgentKey] = s.AgentID
 	}
 	return out
+}
+
+// matchMetadata reports whether memMeta contains every key of filter with an
+// equal value. Equality is JSON-structural, so an int filter matches a float64
+// decoded from JSON, and nested maps/slices compare by value instead of
+// panicking on an incomparable interface.
+func matchMetadata(memMeta, filter map[string]any) bool {
+	for k, want := range filter {
+		got, ok := memMeta[k]
+		if !ok || !jsonEqual(got, want) {
+			return false
+		}
+	}
+	return true
+}
+
+// jsonEqual compares two values by their JSON encoding.
+func jsonEqual(a, b any) bool {
+	ba, err1 := json.Marshal(a)
+	bb, err2 := json.Marshal(b)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return bytes.Equal(ba, bb)
 }

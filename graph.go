@@ -270,6 +270,12 @@ func (m *Manager) RecallGraph(ctx context.Context, query string, opts RecallOpti
 		return base, nil
 	}
 
+	// Expanded memories must pass the same filters as the recall itself, or a
+	// scoped RecallGraph would leak another subject's memories through a shared
+	// entity.
+	filter := opts.Scope.apply(opts.Metadata)
+	updateAccess := opts.UpdateAccess == nil || *opts.UpdateAccess
+
 	seen := make(map[string]bool, len(base))
 	for _, r := range base {
 		seen[r.Memory.ID] = true
@@ -299,6 +305,17 @@ func (m *Manager) RecallGraph(ctx context.Context, query string, opts RecallOpti
 				}
 				if mem == nil {
 					continue
+				}
+				if opts.Type != "" && mem.Type != opts.Type {
+					continue
+				}
+				if !matchMetadata(mem.Metadata, filter) {
+					continue
+				}
+				if updateAccess {
+					mem.AccessCount++
+					mem.LastAccessedAt = time.Now()
+					_ = m.store.Put(ctx, mem)
 				}
 				results = append(results, SearchResult{Memory: mem, GraphExpanded: true})
 				next = append(next, id)

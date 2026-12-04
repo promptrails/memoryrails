@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/pgvector/pgvector-go"
@@ -75,13 +74,15 @@ func New(db *gorm.DB, opts ...Option) (*Store, error) {
 
 func (s *Store) Put(ctx context.Context, mem *memoryrails.Memory) error {
 	metadataJSON := "{}"
-	if mem.Metadata != nil {
-		// Simple JSON encode
-		parts := make([]string, 0, len(mem.Metadata))
-		for k, v := range mem.Metadata {
-			parts = append(parts, fmt.Sprintf(`"%s":"%v"`, k, v))
+	if len(mem.Metadata) > 0 {
+		// Encode with real types (not stringified) and proper escaping, so a
+		// metadata filter's JSONB containment (metadata @> ?) matches values of
+		// any type, and so quotes/newlines in values cannot break the JSON.
+		encoded, err := json.Marshal(mem.Metadata)
+		if err != nil {
+			return fmt.Errorf("pgvector store: encode metadata: %w", err)
 		}
-		metadataJSON = "{" + strings.Join(parts, ",") + "}"
+		metadataJSON = string(encoded)
 	}
 
 	record := MemoryRecord{
@@ -222,6 +223,12 @@ func recordToMemory(r *MemoryRecord) *memoryrails.Memory {
 	}
 	if r.LastAccessedAt != nil {
 		mem.LastAccessedAt = *r.LastAccessedAt
+	}
+	if r.Metadata != "" && r.Metadata != "{}" {
+		var md map[string]any
+		if err := json.Unmarshal([]byte(r.Metadata), &md); err == nil {
+			mem.Metadata = md
+		}
 	}
 	return mem
 }

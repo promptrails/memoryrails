@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/promptrails/memoryrails"
@@ -323,6 +324,17 @@ func payloadToMemory(id string, vector []float32, payload map[string]interface{}
 	}
 	if v, ok := payload["last_accessed_at"].(string); ok {
 		mem.LastAccessedAt, _ = time.Parse(time.RFC3339, v)
+	}
+
+	// Reconstruct metadata from the "meta_"-prefixed payload keys (see Put), so
+	// a round-trip keeps it — including reserved scope keys.
+	for k, v := range payload {
+		if name, ok := strings.CutPrefix(k, "meta_"); ok {
+			if mem.Metadata == nil {
+				mem.Metadata = make(map[string]any)
+			}
+			mem.Metadata[name] = v
+		}
 	}
 
 	return mem

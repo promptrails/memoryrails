@@ -126,12 +126,8 @@ func (s *Store) Search(ctx context.Context, embedding []float32, opts memoryrail
 		"with_vector":     true,
 	}
 
-	if opts.Type != "" {
-		body["filter"] = map[string]interface{}{
-			"must": []map[string]interface{}{
-				{"key": "type", "match": map[string]string{"value": string(opts.Type)}},
-			},
-		}
+	if must := searchMust(opts.Type, opts.Metadata); len(must) > 0 {
+		body["filter"] = map[string]interface{}{"must": must}
 	}
 
 	resp, err := s.request(ctx, http.MethodPost,
@@ -275,6 +271,24 @@ func toUUID(id string) string {
 	h := sha256.Sum256([]byte(id))
 	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
 		h[0:4], h[4:6], h[6:8], h[8:10], h[10:16])
+}
+
+// searchMust builds the Qdrant filter "must" conditions for a type and
+// metadata filter. Metadata is stored under "meta_"-prefixed payload keys (see
+// Put), so each filter key is matched there.
+func searchMust(memType memoryrails.MemoryType, metadata map[string]any) []map[string]interface{} {
+	var must []map[string]interface{}
+	if memType != "" {
+		must = append(must, map[string]interface{}{
+			"key": "type", "match": map[string]interface{}{"value": string(memType)},
+		})
+	}
+	for k, v := range metadata {
+		must = append(must, map[string]interface{}{
+			"key": "meta_" + k, "match": map[string]interface{}{"value": v},
+		})
+	}
+	return must
 }
 
 func payloadToMemory(id string, vector []float32, payload map[string]interface{}) *memoryrails.Memory {

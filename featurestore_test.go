@@ -52,6 +52,17 @@ func (s *recordingStore) List(_ context.Context, opts ListOptions) ([]*Memory, e
 	}
 	// Stable order so tests are deterministic.
 	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
+
+	// Honor Offset/Limit so pagination behavior can be tested.
+	if opts.Offset > 0 {
+		if opts.Offset >= len(list) {
+			return nil, nil
+		}
+		list = list[opts.Offset:]
+	}
+	if opts.Limit > 0 && len(list) > opts.Limit {
+		list = list[:opts.Limit]
+	}
 	return list, nil
 }
 

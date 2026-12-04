@@ -56,6 +56,32 @@ func TestConsolidateAppliesDecisions(t *testing.T) {
 	}
 }
 
+func TestConsolidateIgnoresTargetsOutsideCandidates(t *testing.T) {
+	store := newRecordingStore()
+	// "outsider" exists in the store but is NOT among the search candidates.
+	store.memories["outsider"] = &Memory{ID: "outsider", Content: "another user's memory"}
+	store.memories["cand"] = &Memory{ID: "cand", Content: "a candidate"}
+	store.searchReturns = []SearchResult{{Memory: store.memories["cand"], Similarity: 0.95}}
+
+	// A misbehaving consolidator tries to delete and update memories it was
+	// never shown.
+	con := &scriptedConsolidator{decisions: []Decision{
+		{Action: ActionDelete, ID: "outsider"},
+		{Action: ActionUpdate, ID: "outsider", Content: "hijacked"},
+	}}
+	mgr := NewManager(&mockEmbedder{vector: []float32{1, 0}, dim: 2}, store, WithConsolidator(con))
+
+	if _, err := mgr.Consolidate(context.Background(), "x", TypeFact, nil); err != nil {
+		t.Fatalf("Consolidate: %v", err)
+	}
+	if _, ok := store.memories["outsider"]; !ok {
+		t.Error("a target outside the candidates must not be deleted")
+	}
+	if store.memories["outsider"].Content != "another user's memory" {
+		t.Error("a target outside the candidates must not be updated")
+	}
+}
+
 func TestConsolidateRequiresConsolidator(t *testing.T) {
 	mgr := NewManager(&mockEmbedder{vector: []float32{1, 0}, dim: 2}, newRecordingStore())
 	if _, err := mgr.Consolidate(context.Background(), "x", TypeFact, nil); err == nil {

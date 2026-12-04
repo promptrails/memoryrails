@@ -49,9 +49,9 @@ func (m *Manager) Prune(ctx context.Context, opts ...PruneOptions) (int, error) 
 		opt = opts[0]
 	}
 
-	all, err := m.store.List(ctx, ListOptions{Type: opt.Type})
+	all, err := m.listAll(ctx, opt.Type)
 	if err != nil {
-		return 0, fmt.Errorf("memoryrails: list for prune failed: %w", err)
+		return 0, err
 	}
 	memories := filterByScope(all, opt.Scope)
 
@@ -85,6 +85,26 @@ func (m *Manager) Prune(ctx context.Context, opts ...PruneOptions) (int, error) 
 		}
 	}
 	return deleted, nil
+}
+
+// prunePageSize is how many memories listAll fetches per page.
+const prunePageSize = 500
+
+// listAll pages through the store so eviction sees every memory, not just the
+// store's default first page. It collects the full set before any deletion, so
+// offsets are not shifted mid-collection.
+func (m *Manager) listAll(ctx context.Context, memType MemoryType) ([]*Memory, error) {
+	var all []*Memory
+	for offset := 0; ; offset += prunePageSize {
+		page, err := m.store.List(ctx, ListOptions{Type: memType, Limit: prunePageSize, Offset: offset})
+		if err != nil {
+			return nil, fmt.Errorf("memoryrails: list for prune failed: %w", err)
+		}
+		all = append(all, page...)
+		if len(page) < prunePageSize {
+			return all, nil
+		}
+	}
 }
 
 // filterByScope keeps the memories whose metadata carries every non-empty

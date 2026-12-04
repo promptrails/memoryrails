@@ -117,8 +117,10 @@ func (m *Manager) Consolidate(ctx context.Context, content string, memType Memor
 		return nil, fmt.Errorf("memoryrails: candidate search failed: %w", err)
 	}
 	candidates := make([]*Memory, len(existing))
+	eligible := make(map[string]bool, len(existing))
 	for i, r := range existing {
 		candidates[i] = r.Memory
+		eligible[r.Memory.ID] = true
 	}
 
 	decisions, err := m.consolidator.Decide(ctx, content, candidates)
@@ -128,6 +130,12 @@ func (m *Manager) Consolidate(ctx context.Context, content string, memType Memor
 
 	result := &ConsolidationResult{Decisions: decisions}
 	for _, d := range decisions {
+		// An update/delete may only touch a memory that was offered as a
+		// candidate, so a consolidator cannot reach outside the scope/type it
+		// was given (or invent an ID) to modify an unrelated memory.
+		if (d.Action == ActionUpdate || d.Action == ActionDelete) && !eligible[d.ID] {
+			continue
+		}
 		switch d.Action {
 		case ActionAdd:
 			text := d.Content
@@ -160,6 +168,13 @@ func (m *Manager) Consolidate(ctx context.Context, content string, memType Memor
 		default:
 			return result, fmt.Errorf("memoryrails: unknown consolidation action %q", d.Action)
 		}
+	}
+
+	// Prune once after the whole batch, so a revise-only consolidation still
+	// enforces TTL/capacity (an add prunes via Remember, but update/delete/noop
+	// would not otherwise).
+	if err := m.maybeAutoPrune(ctx); err != nil {
+		return result, err
 	}
 	return result, nil
 }

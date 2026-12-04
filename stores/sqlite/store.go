@@ -115,6 +115,9 @@ func (s *Store) Search(ctx context.Context, embedding []float32, opts memoryrail
 		if err != nil || mem == nil || len(mem.Embedding) == 0 {
 			continue
 		}
+		if !matchMeta(mem.Metadata, opts.Metadata) {
+			continue
+		}
 
 		sim := cosineSimilarity(embedding, mem.Embedding)
 		if sim >= threshold {
@@ -265,6 +268,19 @@ func buildMemory(id, content, memType string, embStr, metaStr, lastAccessStr sql
 	mem.UpdatedAt, _ = time.Parse(time.RFC3339, updatedStr)
 
 	return mem
+}
+
+// matchMeta reports whether memMeta contains every key/value in filterMeta.
+func matchMeta(memMeta, filterMeta map[string]any) bool {
+	if len(filterMeta) == 0 {
+		return true
+	}
+	for k, v := range filterMeta {
+		if memMeta[k] != v {
+			return false
+		}
+	}
+	return true
 }
 
 func cosineSimilarity(a, b []float32) float64 {

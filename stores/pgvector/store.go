@@ -2,6 +2,7 @@ package pgvector
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -131,6 +132,14 @@ func (s *Store) Search(ctx context.Context, embedding []float32, opts memoryrail
 
 	if opts.Type != "" {
 		query = query.Where("type = ?", string(opts.Type))
+	}
+	if len(opts.Metadata) > 0 {
+		filter, err := json.Marshal(opts.Metadata)
+		if err != nil {
+			return nil, fmt.Errorf("pgvector store: encode metadata filter: %w", err)
+		}
+		// JSONB containment: rows whose metadata holds every given key/value.
+		query = query.Where("metadata @> ?", string(filter))
 	}
 
 	query = query.Order("similarity DESC").Limit(limit)

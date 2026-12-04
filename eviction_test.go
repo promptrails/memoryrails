@@ -2,6 +2,7 @@ package memoryrails
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -77,6 +78,29 @@ func TestPruneScoped(t *testing.T) {
 	}
 	if _, ok := store.memories["u2a"]; !ok {
 		t.Error("another user's memory must not be touched by a scoped prune")
+	}
+}
+
+func TestPrunePagesBeyondOneListPage(t *testing.T) {
+	store := newRecordingStore()
+	// More than one page (prunePageSize) so a single List call cannot see all.
+	total := prunePageSize + 50
+	for i := 0; i < total; i++ {
+		id := fmt.Sprintf("m%05d", i)
+		store.memories[id] = &Memory{ID: id, Importance: float64(i) / float64(total)}
+	}
+	mgr := NewManager(&mockEmbedder{vector: []float32{1, 0}, dim: 2}, store,
+		WithEviction(EvictionConfig{MaxMemories: 100}))
+
+	n, err := mgr.Prune(context.Background())
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if want := total - 100; n != want {
+		t.Errorf("expected %d evictions across pages, got %d", want, n)
+	}
+	if len(store.memories) != 100 {
+		t.Errorf("store should be capped at 100, got %d", len(store.memories))
 	}
 }
 

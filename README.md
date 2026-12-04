@@ -29,6 +29,10 @@ go get github.com/promptrails/memoryrails
 - **Pluggable vector stores** — in-memory (included), pgvector, SQLite, Qdrant, Amazon OpenSearch
 - **Importance scoring** — time-based decay + access frequency boost
 - **Semantic search** — cosine similarity with configurable threshold
+- **Consolidation** — mem0-style add/update/delete/noop so new memories revise old ones instead of piling up (bring your own LLM)
+- **Scoping** — isolate memories by user, session or agent
+- **Reranking** — reorder recalls with a cross-encoder or provider rerank endpoint
+- **Eviction** — bound the store by TTL and capacity
 - **Access tracking** — automatic retrieval count and timestamp
 - **Framework independent** — works with any Go LLM library
 
@@ -63,6 +67,10 @@ go get github.com/promptrails/memoryrails
 | [Embedders](docs/embedders.md) | Embedding provider configuration |
 | [Stores](docs/stores.md) | Vector store backends |
 | [Scoring](docs/scoring.md) | Importance decay and retrieval ranking |
+| [Consolidation](docs/consolidation.md) | mem0-style add/update/delete/noop memory reconciliation |
+| [Scoping](docs/scoping.md) | Isolate memories by user, session or agent |
+| [Reranking](docs/reranking.md) | Reorder recalls with a reranker |
+| [Eviction](docs/eviction.md) | TTL and capacity-bounded memory |
 
 Full docs: [promptrails.github.io/memoryrails](https://promptrails.github.io/memoryrails)
 

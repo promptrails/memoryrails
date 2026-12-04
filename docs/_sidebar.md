@@ -2,3 +2,7 @@
 - [Embedders](embedders.md)
 - [Stores](stores.md)
 - [Scoring](scoring.md)
+- [Consolidation](consolidation.md)
+- [Scoping](scoping.md)
+- [Reranking](reranking.md)
+- [Eviction](eviction.md)

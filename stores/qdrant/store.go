@@ -138,16 +138,39 @@ func (s *Store) Search(ctx context.Context, embedding []float32, opts memoryrail
 
 	must, residual := qdrantFilter(opts.Type, opts.Metadata)
 
-	// Structured filters Qdrant cannot express are applied in Go afterwards, so
-	// over-fetch to leave room for what is filtered out.
-	fetch := limit
-	if len(residual) > 0 {
-		fetch = limit * 4
+	// Without structured (Go-side) filters, one fetch of `limit` suffices.
+	if len(residual) == 0 {
+		raw, err := s.searchRaw(ctx, embedding, threshold, limit, must)
+		if err != nil {
+			return nil, err
+		}
+		return s.applyResidual(raw, nil, limit), nil
 	}
 
+	// With residual filters, escalate the fetch until enough results pass the
+	// Go-side filter or the search is exhausted — a fixed over-fetch can hide a
+	// qualifying result behind higher-ranked non-matches.
+	const maxFetch = 10000
+	for fetch := limit * 4; ; fetch *= 4 {
+		if fetch > maxFetch {
+			fetch = maxFetch
+		}
+		raw, err := s.searchRaw(ctx, embedding, threshold, fetch, must)
+		if err != nil {
+			return nil, err
+		}
+		results := s.applyResidual(raw, residual, limit)
+		if len(results) >= limit || len(raw) < fetch || fetch == maxFetch {
+			return results, nil
+		}
+	}
+}
+
+// searchRaw runs one vector search and returns every hit (unfiltered).
+func (s *Store) searchRaw(ctx context.Context, embedding []float32, threshold float64, limit int, must []map[string]interface{}) ([]memoryrails.SearchResult, error) {
 	body := map[string]interface{}{
 		"vector":          embedding,
-		"limit":           fetch,
+		"limit":           limit,
 		"score_threshold": threshold,
 		"with_payload":    true,
 		"with_vector":     true,
@@ -174,19 +197,29 @@ func (s *Store) Search(ctx context.Context, embedding []float32, opts memoryrail
 		return nil, fmt.Errorf("qdrant store: parse error: %w", err)
 	}
 
-	results := make([]memoryrails.SearchResult, 0, len(result.Result))
-	for _, r := range result.Result {
-		mem := payloadToMemory(r.ID, r.Vector, r.Payload)
-		if len(residual) > 0 && !matchResidual(mem.Metadata, residual) {
+	results := make([]memoryrails.SearchResult, len(result.Result))
+	for i, r := range result.Result {
+		results[i] = memoryrails.SearchResult{
+			Memory:     payloadToMemory(r.ID, r.Vector, r.Payload),
+			Similarity: r.Score,
+		}
+	}
+	return results, nil
+}
+
+// applyResidual keeps results matching the residual Go-side filter, up to limit.
+func (s *Store) applyResidual(raw []memoryrails.SearchResult, residual map[string]any, limit int) []memoryrails.SearchResult {
+	out := make([]memoryrails.SearchResult, 0, min(len(raw), limit))
+	for _, r := range raw {
+		if len(residual) > 0 && !matchResidual(r.Memory.Metadata, residual) {
 			continue
 		}
-		results = append(results, memoryrails.SearchResult{Memory: mem, Similarity: r.Score})
-		if len(results) >= limit {
+		out = append(out, r)
+		if len(out) >= limit {
 			break
 		}
 	}
-
-	return results, nil
+	return out
 }
 
 func (s *Store) List(ctx context.Context, opts memoryrails.ListOptions) ([]*memoryrails.Memory, error) {
@@ -400,22 +433,17 @@ func scalarCondition(key string, v any) (map[string]interface{}, bool) {
 		return map[string]interface{}{"key": key, "match": map[string]interface{}{"value": val}}, true
 	case bool:
 		return map[string]interface{}{"key": key, "match": map[string]interface{}{"value": val}}, true
-	case int:
-		return numericRange(key, float64(val)), true
-	case int32:
-		return numericRange(key, float64(val)), true
-	case int64:
-		return numericRange(key, float64(val)), true
-	case float32:
-		return numericRange(key, float64(val)), true
-	case float64:
+	case int, int32, int64, float32, float64:
+		// Pass the value through unchanged so its JSON form matches what Put
+		// stored — widening a float32 to float64 would change the serialized
+		// number (0.1 -> 0.10000000149…) and never match.
 		return numericRange(key, val), true
 	default:
 		return nil, false
 	}
 }
 
-func numericRange(key string, v float64) map[string]interface{} {
+func numericRange(key string, v any) map[string]interface{} {
 	return map[string]interface{}{"key": key, "range": map[string]interface{}{"gte": v, "lte": v}}
 }
 

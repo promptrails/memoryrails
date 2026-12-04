@@ -4,7 +4,9 @@ package pgvector
 
 import (
 	"context"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/promptrails/memoryrails"
 )
@@ -58,5 +60,38 @@ func TestScopeAndMetadataRoundTrip(t *testing.T) {
 	}
 	if len(res) != 1 || res[0].Memory.ID != "bob" {
 		t.Errorf("numeric metadata filter should match bob, got %+v", res)
+	}
+}
+
+func TestListStableAcrossPagesOnEqualTimestamps(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	emb := []float32{1, 0, 0}
+	ts := time.Now().UTC().Truncate(time.Second)
+	const n = 120
+	for i := 0; i < n; i++ {
+		if err := s.Put(ctx, &memoryrails.Memory{ID: fmt.Sprintf("p-%03d", i), Content: "x", Type: memoryrails.TypeFact, Embedding: emb, CreatedAt: ts, UpdatedAt: ts}); err != nil {
+			t.Fatalf("put %d: %v", i, err)
+		}
+	}
+	// Page with equal timestamps; the id tie-breaker must keep paging stable.
+	seen := map[string]bool{}
+	for offset := 0; ; offset += 40 {
+		page, err := s.List(ctx, memoryrails.ListOptions{Limit: 40, Offset: offset})
+		if err != nil {
+			t.Fatalf("list offset %d: %v", offset, err)
+		}
+		for _, m := range page {
+			if seen[m.ID] {
+				t.Fatalf("duplicate id %q across pages (no unique tie-breaker)", m.ID)
+			}
+			seen[m.ID] = true
+		}
+		if len(page) < 40 {
+			break
+		}
+	}
+	if len(seen) != n {
+		t.Errorf("paging missed rows: saw %d of %d", len(seen), n)
 	}
 }

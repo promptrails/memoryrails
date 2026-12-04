@@ -8,10 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/promptrails/memoryrails"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
+
+	"github.com/promptrails/memoryrails"
 )
 
 func newTestStore(t *testing.T) *Store {

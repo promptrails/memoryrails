@@ -116,3 +116,54 @@ func TestScrollPaginatesWithCursor(t *testing.T) {
 		t.Errorf("scroll missed memories: saw %d of %d", len(seen), n)
 	}
 }
+
+func TestFloat32MetadataFilter(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	emb := []float32{1, 0, 0}
+	if err := s.Put(ctx, &memoryrails.Memory{ID: "q-f32", Content: "c", Type: memoryrails.TypeFact, Embedding: emb, Metadata: map[string]any{"score": float32(0.1)}}); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	res, err := s.Search(ctx, emb, memoryrails.SearchOptions{
+		Metadata: map[string]any{"score": float32(0.1)}, Threshold: 0.1, Limit: 10,
+	})
+	if err != nil {
+		t.Fatalf("float32 filter: %v", err)
+	}
+	found := false
+	for _, r := range res {
+		if r.Memory.ID == "q-f32" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("a float32 metadata value must match the same float32 filter")
+	}
+}
+
+func TestResidualOverFetchEscalates(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	emb := []float32{1, 0, 0}
+	// Many identical-score memories; only one carries the structured tag.
+	for i := 0; i < 20; i++ {
+		md := map[string]any(nil)
+		if i == 0 {
+			md = map[string]any{"tags": []any{"needle"}}
+		}
+		if err := s.Put(ctx, &memoryrails.Memory{ID: fmt.Sprintf("q-r%02d", i), Content: "c", Type: memoryrails.TypeFact, Embedding: emb, Metadata: md}); err != nil {
+			t.Fatalf("put %d: %v", i, err)
+		}
+	}
+	// Structured (Go-side) filter with Limit 1: escalation must find the needle
+	// even if it is not in the first over-fetch page.
+	res, err := s.Search(ctx, emb, memoryrails.SearchOptions{
+		Metadata: map[string]any{"tags": []any{"needle"}}, Threshold: 0.1, Limit: 1,
+	})
+	if err != nil {
+		t.Fatalf("residual search: %v", err)
+	}
+	if len(res) != 1 || res[0].Memory.ID != "q-r00" {
+		t.Errorf("escalating over-fetch should surface the single matching memory, got %+v", res)
+	}
+}

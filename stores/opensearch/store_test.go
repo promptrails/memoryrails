@@ -3,7 +3,6 @@ package opensearch
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -247,61 +246,5 @@ func mustJSON(v any) string {
 	return string(b)
 }
 
-func TestSearchScopeUsesKeywordField(t *testing.T) {
-	var searchBody string
-	s := newTestStore(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/_search") {
-			b, _ := io.ReadAll(r.Body)
-			searchBody = string(b)
-		}
-		_, _ = w.Write([]byte(`{"hits":{"hits":[]}}`))
-	})
-
-	_, err := s.Search(context.Background(), []float32{1, 0, 0}, memoryrails.SearchOptions{
-		Metadata: map[string]any{"__user_id": "alice-eu"}, Threshold: 0.1, Limit: 5,
-	})
-	if err != nil {
-		t.Fatalf("Search: %v", err)
-	}
-	if !strings.Contains(searchBody, "metadata.__user_id.keyword") {
-		t.Errorf("scope string filter must use the .keyword subfield for exact match; body=%s", searchBody)
-	}
-}
-
-func TestScrollUsesScrollAPI(t *testing.T) {
-	var firstPath, secondPath string
-	var scrollBody map[string]any
-	s := newTestStore(t, func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case strings.Contains(r.URL.RawQuery, "scroll=1m") && strings.HasSuffix(r.URL.Path, "/_search"):
-			firstPath = r.URL.Path + "?" + r.URL.RawQuery
-			_, _ = w.Write([]byte(`{"_scroll_id":"cur1","hits":{"hits":[{"_id":"m1","_source":{"content":"a"}}]}}`))
-		case r.URL.Path == "/_search/scroll":
-			secondPath = r.URL.Path
-			_ = json.NewDecoder(r.Body).Decode(&scrollBody)
-			_, _ = w.Write([]byte(`{"_scroll_id":"cur2","hits":{"hits":[]}}`))
-		default:
-			_, _ = w.Write([]byte(`{"hits":{"hits":[]}}`))
-		}
-	})
-	ctx := context.Background()
-
-	mems, next, err := s.Scroll(ctx, "", 50, "")
-	if err != nil || len(mems) != 1 || next != "cur1" {
-		t.Fatalf("first scroll: mems=%d next=%q err=%v", len(mems), next, err)
-	}
-	if !strings.Contains(firstPath, "/memories/_search?scroll=1m") {
-		t.Errorf("first scroll path = %q", firstPath)
-	}
-
-	mems, next, err = s.Scroll(ctx, "cur1", 50, "")
-	if err != nil {
-		t.Fatalf("second scroll: %v", err)
-	}
-	if secondPath != "/_search/scroll" || scrollBody["scroll_id"] != "cur1" {
-		t.Errorf("second scroll path=%q body=%+v", secondPath, scrollBody)
-	}
-	if len(mems) != 0 || next != "" {
-		t.Errorf("empty page should end the scroll: mems=%d next=%q", len(mems), next)
-	}
-}
+// Scope isolation and search_after pagination are covered against a live
+// OpenSearch in live_integration_test.go (build tag: integration).

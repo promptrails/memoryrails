@@ -110,6 +110,9 @@ func New(endpoint, index string, dims int, opts ...Option) (*Store, error) {
 
 func (s *Store) Put(ctx context.Context, mem *memoryrails.Memory) error {
 	doc := map[string]any{
+		// id is stored in the source (not only as _id) so it can be a sort
+		// tie-breaker for search_after pagination.
+		"id":               mem.ID,
 		"content":          mem.Content,
 		"type":             string(mem.Type),
 		"importance":       mem.Importance,
@@ -242,54 +245,68 @@ func (s *Store) List(ctx context.Context, opts memoryrails.ListOptions) ([]*memo
 
 var _ memoryrails.Scroller = (*Store)(nil)
 
-// Scroll traverses every document with the Scroll API, which is not bound by
-// index.max_result_window the way from/size paging is — so eviction can scan a
-// large index that deep offset paging could not reach. The cursor is the
-// _scroll_id; the first call passes an empty cursor.
+// Scroll traverses every document with search_after over a unique sort
+// (created_at, id). Unlike from/size paging it is not bound by
+// index.max_result_window, and unlike the Scroll API it needs no server-side
+// context (so it works on OpenSearch Serverless and leaves nothing to clean
+// up). The cursor encodes the previous page's last sort values; the first call
+// passes an empty cursor.
 func (s *Store) Scroll(ctx context.Context, cursor string, limit int, memType memoryrails.MemoryType) ([]*memoryrails.Memory, string, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 
-	var resp []byte
-	var err error
-	if cursor == "" {
-		query := map[string]any{"match_all": map[string]any{}}
-		if filters := termFilters(memType, nil); len(filters) > 0 {
-			query = map[string]any{"bool": map[string]any{"filter": filters}}
-		}
-		body := map[string]any{"size": limit, "query": query}
-		resp, err = s.request(ctx, http.MethodPost, fmt.Sprintf("/%s/_search?scroll=1m", s.index), body)
-	} else {
-		body := map[string]any{"scroll": "1m", "scroll_id": cursor}
-		resp, err = s.request(ctx, http.MethodPost, "/_search/scroll", body)
+	query := map[string]any{"match_all": map[string]any{}}
+	if filters := termFilters(memType, nil); len(filters) > 0 {
+		query = map[string]any{"bool": map[string]any{"filter": filters}}
 	}
+	body := map[string]any{
+		"size":  limit,
+		"query": query,
+		"sort": []map[string]any{
+			{"created_at": map[string]any{"order": "asc"}},
+			{"id": map[string]any{"order": "asc"}},
+		},
+	}
+	if cursor != "" {
+		var after []any
+		if err := json.Unmarshal([]byte(cursor), &after); err != nil {
+			return nil, "", fmt.Errorf("opensearch store: bad scroll cursor: %w", err)
+		}
+		body["search_after"] = after
+	}
+
+	resp, err := s.request(ctx, http.MethodPost, fmt.Sprintf("/%s/_search", s.index), body)
 	if err != nil {
 		return nil, "", err
 	}
 
 	var parsed struct {
-		ScrollID string `json:"_scroll_id"`
-		Hits     struct {
+		Hits struct {
 			Hits []struct {
-				ID     string         `json:"_id"`
-				Source map[string]any `json:"_source"`
+				ID     string          `json:"_id"`
+				Source map[string]any  `json:"_source"`
+				Sort   json.RawMessage `json:"sort"`
 			} `json:"hits"`
 		} `json:"hits"`
 	}
 	if err := json.Unmarshal(resp, &parsed); err != nil {
-		return nil, "", fmt.Errorf("opensearch store: parse scroll response: %w", err)
+		return nil, "", fmt.Errorf("opensearch store: parse search response: %w", err)
 	}
 
-	memories := make([]*memoryrails.Memory, len(parsed.Hits.Hits))
-	for i, h := range parsed.Hits.Hits {
+	hits := parsed.Hits.Hits
+	memories := make([]*memoryrails.Memory, len(hits))
+	for i, h := range hits {
 		memories[i] = sourceToMemory(h.ID, h.Source)
 	}
 
-	// An empty page ends the traversal (and the caller can stop scrolling).
-	next := parsed.ScrollID
-	if len(memories) == 0 {
-		next = ""
+	// A short page is the last one; otherwise the next cursor is the last hit's
+	// sort values.
+	next := ""
+	if len(hits) == limit {
+		if last := hits[len(hits)-1].Sort; len(last) > 0 {
+			next = string(last)
+		}
 	}
 	return memories, next, nil
 }
@@ -309,24 +326,38 @@ func (s *Store) Close() error { return nil }
 func (s *Store) ensureIndex(dims int) error {
 	body := map[string]any{
 		"settings": map[string]any{"index": map[string]any{"knn": true}},
-		"mappings": map[string]any{"properties": map[string]any{
-			"embedding": map[string]any{
-				"type":      "knn_vector",
-				"dimension": dims,
-				"method": map[string]any{
-					"name":       "hnsw",
-					"engine":     s.engine,
-					"space_type": s.space,
-				},
+		"mappings": map[string]any{
+			// Map every string under metadata.* as keyword (not analyzed text),
+			// so an exact term filter — a scope value especially — matches the
+			// field directly, without a ".keyword" subfield that a date-looking
+			// string would not get.
+			"dynamic_templates": []map[string]any{
+				{"metadata_strings": map[string]any{
+					"path_match":         "metadata.*",
+					"match_mapping_type": "string",
+					"mapping":            map[string]any{"type": "keyword"},
+				}},
 			},
-			"content":          map[string]any{"type": "text"},
-			"type":             map[string]any{"type": "keyword"},
-			"importance":       map[string]any{"type": "float"},
-			"access_count":     map[string]any{"type": "integer"},
-			"created_at":       map[string]any{"type": "date"},
-			"updated_at":       map[string]any{"type": "date"},
-			"last_accessed_at": map[string]any{"type": "date"},
-		}},
+			"properties": map[string]any{
+				"embedding": map[string]any{
+					"type":      "knn_vector",
+					"dimension": dims,
+					"method": map[string]any{
+						"name":       "hnsw",
+						"engine":     s.engine,
+						"space_type": s.space,
+					},
+				},
+				"id":               map[string]any{"type": "keyword"},
+				"content":          map[string]any{"type": "text"},
+				"type":             map[string]any{"type": "keyword"},
+				"importance":       map[string]any{"type": "float"},
+				"access_count":     map[string]any{"type": "integer"},
+				"created_at":       map[string]any{"type": "date"},
+				"updated_at":       map[string]any{"type": "date"},
+				"last_accessed_at": map[string]any{"type": "date"},
+			},
+		},
 	}
 	// Ignore "already exists" errors, mirroring the qdrant store.
 	if _, err := s.request(context.Background(), http.MethodPut, "/"+s.index, body); err != nil {
@@ -402,15 +433,11 @@ func termFilters(memType memoryrails.MemoryType, metadata map[string]any) []map[
 		filters = append(filters, map[string]any{"term": map[string]any{"type": string(memType)}})
 	}
 	for k, v := range metadata {
-		field := "metadata." + k
-		// A dynamically-mapped string is analyzed text; its exact-match form is
-		// the ".keyword" subfield. Without this a scope value like "alice-eu"
-		// is tokenized and a term query mismatches or over-matches. Non-string
-		// values are mapped as their scalar type and matched directly.
-		if _, isString := v.(string); isString {
-			field += ".keyword"
-		}
-		filters = append(filters, map[string]any{"term": map[string]any{field: v}})
+		// metadata.* strings are mapped as keyword by the index's
+		// dynamic_template (see ensureIndex), so a term query matches the field
+		// directly — no ".keyword" subfield, which a date-looking string would
+		// not have.
+		filters = append(filters, map[string]any{"term": map[string]any{"metadata." + k: v}})
 	}
 	return filters
 }

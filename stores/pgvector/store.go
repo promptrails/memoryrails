@@ -186,6 +186,9 @@ func (s *Store) List(ctx context.Context, opts memoryrails.ListOptions) ([]*memo
 		orderBy += " DESC"
 	}
 	query = query.Order(orderBy)
+	// A unique tie-breaker so LIMIT/OFFSET paging is stable when timestamps
+	// collide — otherwise paginated eviction can duplicate or skip rows.
+	query = query.Order("id")
 
 	if opts.Offset > 0 {
 		query = query.Offset(opts.Offset)
